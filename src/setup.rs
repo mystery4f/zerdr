@@ -467,7 +467,11 @@ fn parse_tasks(text: &str) -> Result<CstRootNode> {
 }
 
 pub(crate) fn terminal_init_command(executable: &Path) -> String {
-    format!("{} connect --auto", executable.display())
+    #[cfg(windows)]
+    let program = executable.display().to_string().replace('\\', "/");
+    #[cfg(not(windows))]
+    let program = executable.display().to_string();
+    format!("{program} connect --auto")
 }
 
 pub(crate) fn thread_auto_enabled(paths: &Paths) -> bool {
