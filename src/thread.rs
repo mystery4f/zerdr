@@ -1,19 +1,13 @@
-use std::io::{IsTerminal, Write};
-use std::os::fd::AsFd;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nix::errno::Errno;
-use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-use nix::sys::termios::{self, FlushArg, SetArg, Termios};
-use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
-use signal_hook::iterator::Signals;
-
 use crate::error::{Error, Result};
-use crate::herdr::{AgentInfo, Herdr, ManagedChild, SignalForwarder, Workspace};
+use crate::herdr::{AgentInfo, Herdr, ManagedChild, Workspace};
+use crate::platform::{SignalForwarder, Signals, TerminalReader};
 use crate::state::{
     BindingStore, DEFAULT_SESSION_NAME, LeaseSet, OperationGuard, Paths, ThreadLeaseGuard,
     ThreadLeaseSet, ThreadPaneMemory, canonical_git_root, linked_worktree_parent,
@@ -324,12 +318,10 @@ fn attach_cycle(
             None => {
                 // Without a child there is nothing forwarding signals, and the default
                 // disposition would skip the guard cleanup, so watch them here.
-                let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP]).map_err(|error| {
-                    Error::User(format!("failed to register signal handlers: {error}"))
-                })?;
+                let mut signals = Signals::new()?;
                 let mut terminal = DetachedTerminal::enter()?;
                 loop {
-                    if signals.pending().next().is_some() {
+                    if signals.has_pending() {
                         return Ok(CycleOutcome::Interrupted);
                     }
                     // A request while already detached carries nothing new.
@@ -355,7 +347,7 @@ fn attach_cycle(
                 desk.reset();
                 // A signal that landed during this transition was neither polled above
                 // nor forwarded to the new child, so honor it instead of dropping it.
-                if signals.pending().next().is_some() {
+                if signals.has_pending() {
                     spawned.terminate_gracefully();
                     return Ok(CycleOutcome::Interrupted);
                 }
@@ -461,15 +453,8 @@ const FOCUS_OUT: &[u8] = b"\x1b[O";
 /// terminal on stdin nothing but a signal ends the wait; a pane that vanished
 /// meanwhile is noticed on the way back.
 struct DetachedTerminal {
-    stdin: std::io::Stdin,
-    saved: Option<Termios>,
+    reader: TerminalReader,
     in_zed_terminal: bool,
-    /// Cleared once the terminal hangs up, so the wait falls back to sleeping instead
-    /// of spinning on a readiness that never drains.
-    polling: bool,
-    /// Input before this instant is the terminal still answering the dying Herdr
-    /// client's last queries (keyboard protocol and device attribute reports), not
-    /// the user, and is discarded.
     settle_until: Instant,
 }
 
@@ -486,86 +471,41 @@ fn settle() -> Duration {
 
 impl DetachedTerminal {
     fn enter() -> Result<Self> {
-        let stdin = std::io::stdin();
-        if !stdin.is_terminal() {
-            return Ok(Self {
-                stdin,
-                saved: None,
-                in_zed_terminal: in_zed_terminal(),
-                polling: false,
-                settle_until: Instant::now(),
-            });
+        let reader = TerminalReader::enter()?;
+        let in_zed_terminal = in_zed_terminal();
+        if reader.is_raw() {
+            emit(DETACHED_MODES_ON);
+            // Replies that arrived before raw mode sat in the line discipline; drop them
+            // together with anything else queued while the Herdr client was going away.
+            reader.flush_pending_input();
         }
-        let saved = termios::tcgetattr(stdin.as_fd()).map_err(|error| {
-            Error::User(format!("failed to read the terminal attributes: {error}"))
-        })?;
-        let mut raw = saved.clone();
-        termios::cfmakeraw(&mut raw);
-        termios::tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &raw).map_err(|error| {
-            Error::User(format!(
-                "failed to switch the terminal to raw mode: {error}"
-            ))
-        })?;
-        emit(DETACHED_MODES_ON);
-        // Replies that arrived before raw mode sat in the line discipline; drop them
-        // together with anything else queued while the Herdr client was going away.
-        let _ = termios::tcflush(stdin.as_fd(), FlushArg::TCIFLUSH);
+        let settle_until = if reader.is_raw() {
+            Instant::now() + settle()
+        } else {
+            Instant::now()
+        };
         Ok(Self {
-            stdin,
-            saved: Some(saved),
-            in_zed_terminal: in_zed_terminal(),
-            polling: true,
-            settle_until: Instant::now() + settle(),
+            reader,
+            in_zed_terminal,
+            settle_until,
         })
     }
 
     /// Waits up to `interval` for the user; true when the terminal produced anything
     /// but focus-out reports.
     fn woken(&mut self, interval: Duration) -> Result<bool> {
-        if !self.polling {
-            thread::sleep(interval);
+        let Some(bytes) = self.reader.woken(interval)? else {
             return Ok(false);
-        }
-        let timeout = PollTimeout::try_from(interval).unwrap_or(PollTimeout::MAX);
-        let mut fds = [PollFd::new(self.stdin.as_fd(), PollFlags::POLLIN)];
-        match poll(&mut fds, timeout) {
-            Ok(0) | Err(Errno::EINTR) => return Ok(false),
-            Ok(_) => {}
-            Err(error) => {
-                return Err(Error::User(format!(
-                    "failed to wait for the thread terminal: {error}"
-                )));
-            }
-        }
-        let readable = fds[0]
-            .revents()
-            .is_some_and(|events| events.contains(PollFlags::POLLIN));
-        if !readable {
-            self.polling = false;
-            return Ok(false);
-        }
-        let mut buffer = [0u8; 512];
-        match nix::unistd::read(self.stdin.as_fd(), &mut buffer) {
-            Ok(0) => {
-                self.polling = false;
-                Ok(false)
-            }
-            Ok(count) => {
-                let settled = Instant::now() >= self.settle_until;
-                let user_input = is_user_input(&buffer[..count]);
-                let zed_in_use = self.zed_can_be_in_use();
-                debug_log(&format!(
-                    "detached input {:?} settled={settled} user_input={user_input} zed_in_use={zed_in_use} frontmost={:?}",
-                    String::from_utf8_lossy(&buffer[..count]),
-                    Zed::frontmost_is_zed()
-                ));
-                Ok(settled && user_input && zed_in_use)
-            }
-            Err(Errno::EINTR | Errno::EAGAIN) => Ok(false),
-            Err(error) => Err(Error::User(format!(
-                "failed to read the thread terminal: {error}"
-            ))),
-        }
+        };
+        let settled = Instant::now() >= self.settle_until;
+        let user_input = is_user_input(&bytes);
+        let zed_in_use = self.zed_can_be_in_use();
+        debug_log(&format!(
+            "detached input {:?} settled={settled} user_input={user_input} zed_in_use={zed_in_use} frontmost={:?}",
+            String::from_utf8_lossy(&bytes),
+            Zed::frontmost_is_zed()
+        ));
+        Ok(settled && user_input && zed_in_use)
     }
 
     /// Nobody can type into a Zed thread while Zed is in the background, so anything
@@ -577,18 +517,16 @@ impl DetachedTerminal {
     }
 
     fn leave(&mut self) {
-        if let Some(saved) = self.saved.take() {
+        if self.reader.is_raw() {
             emit(DETACHED_MODES_OFF);
-            let _ = termios::tcsetattr(self.stdin.as_fd(), SetArg::TCSANOW, &saved);
+            self.reader.restore();
         }
     }
 
     /// Drops whatever the user typed between the wake and this point: it was aimed at
     /// a thread that was not taking input, not at the agent about to receive stdin.
     fn discard_pending_input(&self) {
-        if self.stdin.is_terminal() {
-            let _ = termios::tcflush(self.stdin.as_fd(), FlushArg::TCIFLUSH);
-        }
+        self.reader.flush_pending_input();
     }
 }
 

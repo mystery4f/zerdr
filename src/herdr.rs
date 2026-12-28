@@ -4,13 +4,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::Pid;
 use serde_json::Value;
-use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
-use signal_hook::iterator::{Handle as SignalHandle, Signals};
 
 use crate::error::{Error, Result};
+use crate::platform::SignalForwarder;
 use crate::state::{
     DEFAULT_SESSION_NAME, LeaseSet, LifecycleGuard, Paths, RouteStore, RouteStrategy, SyncGuard,
 };
@@ -618,25 +615,35 @@ impl ManagedChild {
     /// must not wedge the caller behind an unbounded wait, so after a grace period
     /// the termination escalates to SIGKILL.
     pub(crate) fn terminate_gracefully(&mut self) {
-        if !self.running {
-            return;
+        #[cfg(not(unix))]
+        {
+            self.terminate();
         }
-        let _ = kill(Pid::from_raw(self.child.id() as i32), Signal::SIGTERM);
-        let deadline = Instant::now() + term_grace();
-        loop {
-            match self.child.try_wait() {
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Ok(Some(_)) | Err(_) => break,
-                Ok(None) => {
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    break;
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{Signal, kill};
+            use nix::unistd::Pid;
+
+            if !self.running {
+                return;
+            }
+            let _ = kill(Pid::from_raw(self.child.id() as i32), Signal::SIGTERM);
+            let deadline = Instant::now() + term_grace();
+            loop {
+                match self.child.try_wait() {
+                    Ok(None) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) => {
+                        let _ = self.child.kill();
+                        let _ = self.child.wait();
+                        break;
+                    }
                 }
             }
+            self.running = false;
         }
-        self.running = false;
     }
 }
 
@@ -646,6 +653,7 @@ impl Drop for ManagedChild {
     }
 }
 
+#[cfg(unix)]
 fn term_grace() -> Duration {
     const DEFAULT_TERM_GRACE_MS: u64 = 5_000;
     Duration::from_millis(
@@ -654,39 +662,6 @@ fn term_grace() -> Duration {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(DEFAULT_TERM_GRACE_MS),
     )
-}
-
-pub(crate) struct SignalForwarder {
-    handle: SignalHandle,
-    thread: Option<thread::JoinHandle<()>>,
-}
-
-impl SignalForwarder {
-    pub(crate) fn new(child_pid: u32) -> Result<Self> {
-        let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])
-            .map_err(|error| Error::User(format!("failed to register signal handlers: {error}")))?;
-        let handle = signals.handle();
-        let thread = thread::spawn(move || {
-            for signal in signals.forever() {
-                if let Ok(signal) = Signal::try_from(signal) {
-                    let _ = kill(Pid::from_raw(child_pid as i32), signal);
-                }
-            }
-        });
-        Ok(Self {
-            handle,
-            thread: Some(thread),
-        })
-    }
-}
-
-impl Drop for SignalForwarder {
-    fn drop(&mut self) {
-        self.handle.close();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
 }
 
 fn parse_created_workspace(value: &Value, what: &str) -> Result<CreatedWorkspace> {

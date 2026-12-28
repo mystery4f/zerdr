@@ -1,3 +1,4 @@
+#![cfg(unix)]
 mod support;
 
 use assert_cmd::cargo::cargo_bin_cmd;

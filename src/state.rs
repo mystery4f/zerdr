@@ -109,6 +109,10 @@ impl Paths {
 }
 
 fn default_zed_config_file(name: &str) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("APPDATA") {
+        return PathBuf::from(path).join("Zed").join(name);
+    }
     if let Some(path) = std::env::var_os("XDG_CONFIG_HOME") {
         return PathBuf::from(path).join("zed").join(name);
     }

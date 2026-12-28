@@ -2,7 +2,7 @@ id = "zerdr"
 name = "zerdr"
 version = "@VERSION@"
 min_herdr_version = "0.8.0"
-platforms = ["macos", "linux"]
+platforms = ["macos", "linux", "windows"]
 
 [[actions]]
 id = "open-zed"

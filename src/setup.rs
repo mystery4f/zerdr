@@ -649,6 +649,14 @@ fn stable_executable() -> Result<PathBuf> {
         if candidate.is_file() {
             return absolute_path(candidate);
         }
+        let suffixed = directory.join(format!(
+            "{}{}",
+            arg0.to_string_lossy(),
+            std::env::consts::EXE_SUFFIX
+        ));
+        if !std::env::consts::EXE_SUFFIX.is_empty() && suffixed.is_file() {
+            return absolute_path(suffixed);
+        }
     }
     Err(Error::User(
         "could not find the invoked zerdr executable in PATH".to_owned(),
@@ -667,7 +675,17 @@ fn absolute_path(path: PathBuf) -> Result<PathBuf> {
 
 fn shell_quote(path: &Path) -> String {
     let value = path.as_os_str().to_string_lossy();
-    format!("'{}'", value.replace('\'', "'\\''"))
+    #[cfg(windows)]
+    {
+        if value.contains(' ') {
+            return format!("\"{value}\"");
+        }
+        value.into_owned()
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
 }
 
 fn task_label(value: &Value) -> Option<&str> {

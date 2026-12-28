@@ -29,7 +29,7 @@ impl RemoteEnvironment {
 
     pub fn rejection(&self) -> Error {
         Error::User(format!(
-            "zerdr runtime commands require a local macOS or Linux environment; detected {}",
+            "zerdr runtime commands require a local macOS, Linux, or Windows environment; detected {}",
             self.markers.join(", ")
         ))
     }

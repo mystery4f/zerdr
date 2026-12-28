@@ -2,6 +2,7 @@ pub mod cli;
 pub mod doctor;
 pub mod error;
 pub mod herdr;
+mod platform;
 pub mod runtime;
 pub mod setup;
 pub mod state;

@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use jsonc_parser::ParseOptions;
@@ -278,8 +277,7 @@ fn inspect_static_installation(paths: &Paths, report: &mut Report) {
 }
 
 fn is_executable(path: &Path) -> bool {
-    fs::metadata(path)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    crate::platform::is_executable_file(path)
 }
 
 fn inspect_manifest(paths: &Paths, install: &InstallState) -> Result<()> {
